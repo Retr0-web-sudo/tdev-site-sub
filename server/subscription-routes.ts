@@ -9,7 +9,6 @@ import { neon, neonConfig } from '@neondatabase/serverless';
 import { authenticate, requireAdmin, AuthRequest, cacheControl } from './middleware';
 import {
   subscriptionPlanSchema,
-  createSubscriptionSchema,
   updateSubscriptionSchema,
   styleQuizSchema,
   shipOrderSchema,
@@ -88,50 +87,9 @@ router.get('/subscription-plans/:slug', cacheControl(300), async (req, res) => {
 //  AUTHENTICATED: Subscriptions
 // ══════════════════════════════════════════════
 
-router.post('/subscriptions', authenticate, async (req: AuthRequest, res: Response) => {
-  try {
-    const parsed = createSubscriptionSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ success: false, error: parsed.error.errors[0].message });
-
-    const userId = req.userId!;
-    const { planId, shippingAddress } = parsed.data;
-
-    // Check plan exists
-    const plans = await sql('SELECT * FROM public.subscription_plans WHERE id = $1 AND is_active = true', [planId]);
-    if (!plans[0]) return res.status(404).json({ success: false, error: 'Plan not found' });
-
-    // Check no active subscription
-    const existing = await sql(
-      "SELECT id FROM public.subscriptions WHERE user_id = $1 AND status = 'active' LIMIT 1",
-      [userId]
-    );
-    if (existing[0]) return res.status(409).json({ success: false, error: 'You already have an active subscription' });
-
-    // Get user profile for style preferences
-    const quiz = await sql('SELECT * FROM public.style_quizzes WHERE user_id = $1 LIMIT 1', [userId]);
-
-    const now = new Date();
-    const nextMonth = new Date(now);
-    nextMonth.setMonth(nextMonth.getMonth() + 1);
-
-    const id = uuidv4();
-    await sql(
-      `INSERT INTO public.subscriptions (id, user_id, plan_id, status, shipping_address, style_preferences, current_period_start, current_period_end, next_billing_date)
-       VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8)`,
-      [
-        id, userId, planId,
-        JSON.stringify(shippingAddress || {}),
-        JSON.stringify(quiz[0] ? { sizes: quiz[0].sizes, colors: quiz[0].preferred_colors, styles: quiz[0].preferred_styles } : {}),
-        now.toISOString(), nextMonth.toISOString(), nextMonth.toISOString(),
-      ]
-    );
-
-    const sub = await sql('SELECT * FROM public.subscriptions WHERE id = $1', [id]);
-    res.status(201).json({ success: true, data: fixNumeric(sub[0]) });
-  } catch (err: any) {
-    logger.error('Failed to create subscription', { error: err.message });
-    res.status(500).json({ success: false, error: 'Failed to create subscription' });
-  }
+// Checkout is read-only until a verified payment gateway and webhook exist.
+router.post('/subscriptions', authenticate, async (_req: AuthRequest, res: Response) => {
+  return res.status(503).json({ success: false, error: 'Subscription checkout is not available yet. No payment was collected.' });
 });
 
 router.get('/subscriptions/mine', authenticate, async (req: AuthRequest, res: Response) => {
@@ -155,6 +113,10 @@ router.patch('/subscriptions/:id', authenticate, async (req: AuthRequest, res: R
   try {
     const parsed = updateSubscriptionSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ success: false, error: parsed.error.errors[0].message });
+
+    if (parsed.data.status === 'active' || parsed.data.planId) {
+      return res.status(503).json({ success: false, error: 'Activating or changing a plan requires verified payment processing.' });
+    }
 
     const { id } = req.params;
     const userId = req.userId!;
@@ -464,60 +426,14 @@ router.get('/subscription-plans/:slug/curate', cacheControl(60), async (req, res
 // ══════════════════════════════════════════════
 
 router.post('/cron/billing', async (req, res) => {
-  // Verify cron secret
-  const secret = req.headers['x-cron-secret'];
-  if (secret !== process.env.CRON_SECRET) {
+  // Missing configuration must not authorize this privileged endpoint.
+  const configuredSecret = process.env.CRON_SECRET;
+  if (!configuredSecret || req.headers['x-cron-secret'] !== configuredSecret) {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
-
-  try {
-    // Find subscriptions due for billing
-    const dueSubs = await sql(
-      `SELECT s.*, sp.price, sp.name as plan_name
-       FROM public.subscriptions s
-       JOIN public.subscription_plans sp ON s.plan_id = sp.id
-       WHERE s.status = 'active' AND s.next_billing_date <= now()`
-    );
-
-    let billed = 0;
-    let failed = 0;
-
-    for (const sub of dueSubs) {
-      try {
-        // Record payment
-        await sql(
-          `INSERT INTO public.subscription_payments (id, subscription_id, user_id, amount, currency, payment_method, status, transaction_id, paid_at, created_at)
-           VALUES ($1, $2, $3, $4, 'GHS', 'recurring', 'succeeded', $5, now(), now())`,
-          [uuidv4(), sub.id, sub.user_id, sub.price, `txn_recurring_${Date.now()}_${sub.id.slice(0, 8)}`]
-        );
-
-        // Create next order
-        await sql(
-          `INSERT INTO public.subscription_orders (id, subscription_id, user_id, status, items, amount, shipping_address, created_at, updated_at)
-           VALUES ($1, $2, $3, 'pending', '[]', $4, $5, now(), now())`,
-          [uuidv4(), sub.id, sub.user_id, sub.price, sub.shipping_address || '{}']
-        );
-
-        // Advance billing date
-        const nextDate = new Date(sub.next_billing_date);
-        nextDate.setMonth(nextDate.getMonth() + 1);
-        await sql(
-          'UPDATE public.subscriptions SET next_billing_date = $1, current_period_end = $1, updated_at = now() WHERE id = $2',
-          [nextDate.toISOString(), sub.id]
-        );
-
-        billed++;
-      } catch (err) {
-        failed++;
-        logger.error('Billing failed for subscription', { subscriptionId: sub.id, error: err });
-      }
-    }
-
-    res.json({ success: true, data: { due: dueSubs.length, billed, failed } });
-  } catch (err: any) {
-    logger.error('Billing cron failed', { error: err.message });
-    res.status(500).json({ success: false, error: 'Billing cron failed' });
-  }
+  // Never fabricate a successful transaction or fulfillment order. A real
+  // verified provider is required before this route can renew subscriptions.
+  return res.status(503).json({ success: false, error: 'Recurring billing is not configured.' });
 });
 
 // ══════════════════════════════════════════════
