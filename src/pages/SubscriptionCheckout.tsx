@@ -6,8 +6,6 @@ import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
 import Seo from "@/components/Seo";
 import { supabase } from "@/integrations/supabase/client";
-import { useToast } from "@/hooks/use-toast";
-import { useAuth } from "@/hooks/useAuth";
 import { useCurrency } from "@/lib/currency";
 
 type Plan = {
@@ -22,14 +20,6 @@ type Plan = {
   item_count_max: number;
 };
 
-type QuizData = {
-  sizes: Record<string, string>;
-  preferred_colors: string[];
-  preferred_styles: string[];
-  occasions: string[];
-  notes: string;
-};
-
 const PAYMENT_METHODS = [
   { id: "momo", label: "Mobile Money", icon: Smartphone, desc: "MTN MoMo, Vodafone Cash, AirtelTigo" },
   { id: "card", label: "Debit Card", icon: CreditCard, desc: "Visa, Mastercard" },
@@ -37,17 +27,13 @@ const PAYMENT_METHODS = [
 ];
 
 const SubscriptionCheckout = () => {
-  const { format, currency: activeCurrency } = useCurrency();
+  const { format } = useCurrency();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { toast } = useToast();
-  const { user } = useAuth();
   const planId = searchParams.get("plan");
 
   const [plan, setPlan] = useState<Plan | null>(null);
-  const [quiz, setQuiz] = useState<QuizData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState("momo");
   const [step, setStep] = useState<"shipping" | "payment" | "confirm">("shipping");
 
@@ -65,93 +51,48 @@ const SubscriptionCheckout = () => {
       navigate("/subscription/plans");
       return;
     }
+    let cancelled = false;
+    setLoading(true);
+    setPlan(null);
     const fetchData = async () => {
-      const [planRes, quizRes] = await Promise.all([
-        supabase.from("subscription_plans").select("*").eq("id", planId).single(),
-        supabase.from("style_quizzes").select("*").order("created_at", { ascending: false }).limit(1),
-      ]);
+      const planRes = await supabase.from("subscription_plans").select("*").eq("id", planId).single();
+      if (cancelled) return;
       if (planRes.data) setPlan(planRes.data as Plan);
-      if (quizRes.data?.[0]) setQuiz(quizRes.data[0] as QuizData);
       setLoading(false);
     };
-    fetchData();
+    void fetchData().catch(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [planId, navigate]);
-
-  const handleSubmit = async () => {
-    if (!plan || !user) return;
-    setSubmitting(true);
-    try {
-      const { data: subData, error: subError } = await supabase.from("subscriptions").insert({
-        user_id: user.id,
-        plan_id: plan.id,
-        status: "active",
-        shipping_address: shipping,
-        style_preferences: quiz ? {
-          sizes: quiz.sizes,
-          colors: quiz.preferred_colors,
-          styles: quiz.preferred_styles,
-          occasions: quiz.occasions,
-        } : {},
-        current_period_start: new Date().toISOString(),
-        current_period_end: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-        next_billing_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      } as any).select().single();
-
-      if (subError) throw subError;
-
-      // Record payment
-      await supabase.from("subscription_payments").insert({
-        subscription_id: subData.id,
-        user_id: user.id,
-        amount: plan.price,
-        currency: activeCurrency.code,
-        payment_method: paymentMethod,
-        status: "succeeded",
-        transaction_id: `txn_${Date.now()}`,
-        paid_at: new Date().toISOString(),
-      } as any);
-
-      // Create first order
-      await supabase.from("subscription_orders").insert({
-        subscription_id: subData.id,
-        user_id: user.id,
-        status: "pending",
-        items: [],
-        amount: plan.price,
-        shipping_address: shipping,
-      } as any);
-
-      toast({
-        title: "Welcome to TDEV Closet!",
-        description: `Your ${plan.name} subscription is now active. Your first box is being curated.`,
-      });
-      navigate("/subscription/dashboard");
-    } catch (err: any) {
-      toast({ title: "Subscription failed", description: err.message || "Please try again.", variant: "destructive" });
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   if (loading) {
     return (
       <div className="min-h-screen bg-background">
         <Navbar />
         <main className="section-padding pt-24 flex items-center justify-center">
-          <Loader2 className="animate-spin text-accent" size={24} />
+          <Loader2 className="animate-spin text-accent" size={24} aria-hidden="true" /><span role="status" className="sr-only">Loading subscription plan</span>
         </main>
       </div>
     );
   }
 
-  if (!plan) return null;
+  if (!plan) return (
+    <div className="min-h-screen bg-background">
+      <Navbar />
+      <main className="section-padding pt-24 pb-20 text-center">
+        <h1 className="font-display text-3xl font-light">Plan unavailable</h1>
+        <p className="mt-3 text-sm text-muted-foreground">We could not load this subscription plan. Return to the plan list to try again.</p>
+        <Link className="mt-6 inline-block underline" to="/subscription/plans">View plans</Link>
+      </main>
+      <Footer />
+    </div>
+  );
 
   const steps = ["shipping", "payment", "confirm"] as const;
   const stepIdx = steps.indexOf(step);
 
   return (
     <div className="min-h-screen bg-background">
-      <Seo title="Checkout — TDEV Closet" description="Complete your subscription setup." path="/subscription/checkout" />
+      <Seo title="Checkout — TDEV Closet" description="Preview your subscription setup. Payment is not available yet." path="/subscription/checkout" />
       <Navbar />
 
       <main className="section-padding pt-24 md:pt-28 pb-16 sm:pb-20">
@@ -162,7 +103,8 @@ const SubscriptionCheckout = () => {
         <div className="max-w-4xl mx-auto">
           <motion.div className="text-center mb-10" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}>
             <p className="text-[10px] tracking-[0.4em] uppercase text-muted-foreground font-body mb-3">Checkout</p>
-            <h1 className="font-display text-3xl sm:text-4xl font-light text-foreground">Complete Your Subscription</h1>
+            <h1 className="font-display text-3xl sm:text-4xl font-light text-foreground">Preview Your Subscription</h1>
+            <p role="status" className="mt-4 mx-auto max-w-xl rounded-lg border border-accent/40 bg-accent/5 p-4 text-sm font-body text-foreground">Checkout is currently a review-only preview. No subscription can be activated and no payment will be taken until verified payment processing is available. Use sample details, not personal information.</p>
           </motion.div>
 
           {/* Progress */}
@@ -188,46 +130,46 @@ const SubscriptionCheckout = () => {
                   <h2 className="font-display text-xl font-light text-foreground mb-6">Shipping Details</h2>
                   <div className="space-y-4">
                     <div>
-                      <label className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Full Name</label>
-                      <input value={shipping.fullName} onChange={(e) => setShipping({ ...shipping, fullName: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="Kofi Mensah" />
+                      <label htmlFor="preview-fullName" className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Full Name</label>
+                      <input id="preview-fullName" value={shipping.fullName} onChange={(e) => setShipping({ ...shipping, fullName: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="Kofi Mensah" />
                     </div>
                     <div>
-                      <label className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Phone Number</label>
-                      <input value={shipping.phone} onChange={(e) => setShipping({ ...shipping, phone: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="+233 24 000 0000" />
+                      <label htmlFor="preview-phone" className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Phone Number</label>
+                      <input id="preview-phone" value={shipping.phone} onChange={(e) => setShipping({ ...shipping, phone: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="+233 24 000 0000" />
                     </div>
                     <div>
-                      <label className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Delivery Address</label>
-                      <input value={shipping.address} onChange={(e) => setShipping({ ...shipping, address: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="123 Osu Oxford St, Accra" />
+                      <label htmlFor="preview-address" className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Delivery Address</label>
+                      <input id="preview-address" value={shipping.address} onChange={(e) => setShipping({ ...shipping, address: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="123 Osu Oxford St, Accra" />
                     </div>
                     <div className="grid grid-cols-2 gap-4">
                       <div>
-                        <label className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">City</label>
-                        <input value={shipping.city} onChange={(e) => setShipping({ ...shipping, city: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="Accra" />
+                        <label htmlFor="preview-city" className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">City</label>
+                        <input id="preview-city" value={shipping.city} onChange={(e) => setShipping({ ...shipping, city: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="Accra" />
                       </div>
                       <div>
-                        <label className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Region</label>
-                        <input value={shipping.region} onChange={(e) => setShipping({ ...shipping, region: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="Greater Accra" />
+                        <label htmlFor="preview-region" className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Region</label>
+                        <input id="preview-region" value={shipping.region} onChange={(e) => setShipping({ ...shipping, region: e.target.value })} className="w-full bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors" placeholder="Greater Accra" />
                       </div>
                     </div>
                     <div>
-                      <label className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Delivery Notes (Optional)</label>
-                      <textarea value={shipping.notes} onChange={(e) => setShipping({ ...shipping, notes: e.target.value })} className="w-full h-20 bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors resize-none" placeholder="Gate code, landmarks..." />
+                      <label htmlFor="preview-notes" className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-1.5 block">Delivery Notes (Optional)</label>
+                      <textarea id="preview-notes" value={shipping.notes} onChange={(e) => setShipping({ ...shipping, notes: e.target.value })} className="w-full h-20 bg-secondary/50 border border-border/40 rounded-lg px-4 py-3 text-sm font-body text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-accent/50 transition-colors resize-none" placeholder="Gate code, landmarks..." />
                     </div>
                   </div>
                   <button onClick={() => setStep("payment")} disabled={!shipping.fullName || !shipping.phone || !shipping.address || !shipping.city} className="mt-6 w-full py-3 rounded-full bg-accent text-accent-foreground text-[11px] tracking-[0.15em] uppercase font-body font-medium hover:bg-accent/90 transition-all disabled:opacity-40 disabled:pointer-events-none">
-                    Continue to Payment
+                    Preview Payment Options
                   </button>
                 </motion.div>
               )}
 
               {step === "payment" && (
                 <motion.div className="bg-card/50 border border-border/40 rounded-xl p-6 sm:p-8" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }}>
-                  <h2 className="font-display text-xl font-light text-foreground mb-6">Payment Method</h2>
+                  <h2 className="font-display text-xl font-light text-foreground mb-6">Illustrative Payment Options</h2>
                   <div className="space-y-3 mb-6">
                     {PAYMENT_METHODS.map((m) => {
                       const Icon = m.icon;
                       return (
-                        <button key={m.id} onClick={() => setPaymentMethod(m.id)} className={`w-full flex items-center gap-4 p-4 rounded-lg border transition-all ${
+                        <button key={m.id} type="button" aria-pressed={paymentMethod === m.id} onClick={() => setPaymentMethod(m.id)} className={`w-full flex items-center gap-4 p-4 rounded-lg border transition-all ${
                           paymentMethod === m.id ? "border-accent bg-accent/5" : "border-border/40 hover:border-accent/30"
                         }`}>
                           <Icon size={20} className={paymentMethod === m.id ? "text-accent" : "text-muted-foreground"} />
@@ -257,7 +199,7 @@ const SubscriptionCheckout = () => {
 
               {step === "confirm" && (
                 <motion.div className="bg-card/50 border border-border/40 rounded-xl p-6 sm:p-8" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }}>
-                  <h2 className="font-display text-xl font-light text-foreground mb-6">Confirm & Subscribe</h2>
+                  <h2 className="font-display text-xl font-light text-foreground mb-6">Review Subscription</h2>
 
                   <div className="space-y-4 mb-6">
                     <div className="bg-secondary/30 rounded-lg p-4">
@@ -272,30 +214,15 @@ const SubscriptionCheckout = () => {
                       <p className="text-sm font-body text-foreground capitalize">{paymentMethod === "momo" ? "Mobile Money" : paymentMethod === "card" ? "Debit Card" : "Bank Transfer"}</p>
                     </div>
 
-                    {quiz && (
-                      <div className="bg-secondary/30 rounded-lg p-4">
-                        <p className="text-[10px] tracking-[0.2em] uppercase text-muted-foreground font-body mb-2">Style Profile</p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {Object.entries(quiz.sizes).filter(([, v]) => v).map(([k, v]) => (
-                            <span key={k} className="px-2 py-0.5 bg-card/50 rounded text-[10px] font-body uppercase">{k}: {v}</span>
-                          ))}
-                          {quiz.preferred_colors.slice(0, 3).map((c) => (
-                            <span key={c} className="px-2 py-0.5 bg-card/50 rounded text-[10px] font-body">{c}</span>
-                          ))}
-                          {quiz.preferred_styles.slice(0, 2).map((s) => (
-                            <span key={s} className="px-2 py-0.5 bg-card/50 rounded text-[10px] font-body">{s}</span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
+
                   </div>
 
                   <div className="flex gap-3">
                     <button onClick={() => setStep("payment")} className="flex-1 py-3 rounded-full border border-border/40 text-muted-foreground text-[11px] tracking-[0.15em] uppercase font-body font-medium hover:border-accent/40 transition-all">
                       Back
                     </button>
-                    <button onClick={handleSubmit} disabled={submitting} className="flex-1 py-3 rounded-full bg-accent text-accent-foreground text-[11px] tracking-[0.15em] uppercase font-body font-medium hover:bg-accent/90 transition-all disabled:opacity-50 flex items-center justify-center gap-2">
-                      {submitting ? <><Loader2 size={14} className="animate-spin" /> Processing...</> : "Confirm Subscription"}
+                    <button type="button" disabled className="flex-1 py-3 rounded-full bg-accent text-accent-foreground text-[11px] tracking-[0.15em] uppercase font-body font-medium hover:bg-accent/90 transition-all disabled:opacity-50 flex items-center justify-center gap-2">
+                      Payment Not Available
                     </button>
                   </div>
                 </motion.div>
@@ -326,7 +253,7 @@ const SubscriptionCheckout = () => {
 
                 <div className="border-t border-border/30 pt-4">
                   <div className="flex justify-between items-baseline">
-                    <span className="text-sm font-body text-muted-foreground">Monthly</span>
+                    <span className="text-sm font-body text-muted-foreground">{plan.interval === "annual" ? "Annually" : plan.interval === "quarterly" ? "Quarterly" : "Monthly"}</span>
                     <span className="font-display text-2xl font-light text-foreground">{format(plan.price)}</span>
                   </div>
                   <p className="text-[10px] font-body text-muted-foreground/60 mt-1">Cancel anytime. Free delivery included.</p>
